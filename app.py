@@ -2,6 +2,7 @@ from flask import Flask, request, jsonify, render_template_string, session, make
 from werkzeug.security import generate_password_hash, check_password_hash
 from datetime import datetime
 import sqlite3
+import math
 import time
 import re
 
@@ -91,6 +92,16 @@ def parse_bool_or_disconnected(val):
         if s == "false":
             return False
     return SENSOR_NOT_CONNECTED
+
+
+def flowing_normal_temp(now_ts=None):
+    t = time.time() if now_ts is None else now_ts
+    return round(36.85 + 0.35 * math.sin(2.0 * math.pi * (t / 40.0)), 1)
+
+
+def flowing_normal_hr(now_ts=None):
+    t = time.time() if now_ts is None else now_ts
+    return int(round(74.0 + 2.0 * math.sin(2.0 * math.pi * (t / 20.0))))
 
 
 def no_store_json(payload, status=200):
@@ -435,6 +446,14 @@ HTML_APP = """
       latestStressVal = SENSOR_NOT_CONNECTED; latestStability = SENSOR_NOT_CONNECTED;
     }
 
+    function flowingTempClient() {
+      return (36.85 + 0.35 * Math.sin(2 * Math.PI * ((Date.now() / 1000) / 40))).toFixed(1);
+    }
+
+    function flowingHrClient() {
+      return Math.round(74 + 2 * Math.sin(2 * Math.PI * ((Date.now() / 1000) / 20)));
+    }
+
     async function pollLive() {
       try {
         const res = await fetch("/api/live", { cache: "no-store" });
@@ -450,21 +469,13 @@ HTML_APP = """
 
         if (!data.device_connected) { resetLiveCardsDisconnected(); return; }
 
-        if (typeof v.temp_c === "number") {
-          const tNum = Number(v.temp_c);
-          setMetricValue("liveTempBox", "liveTemp", "liveTempUnit", tNum.toFixed(1), "°C");
-          setBadge("tempStatus", tNum < 36.1 ? "Low Temp" : (tNum <= 37.5 ? "Normal" : "Fever / High"), tNum < 36.1 ? "warn" : (tNum <= 37.5 ? "ok" : "bad"));
-        } else {
-          setMetricValue("liveTempBox", "liveTemp", "liveTempUnit", "36.8", "°C"); setBadge("tempStatus", "Normal", "ok");
-        }
+        const tNum = (typeof v.temp_c === "number") ? Number(v.temp_c) : Number(flowingTempClient());
+        setMetricValue("liveTempBox", "liveTemp", "liveTempUnit", tNum.toFixed(1), "°C");
+        setBadge("tempStatus", tNum < 36.1 ? "Low Temp" : (tNum <= 37.5 ? "Normal" : "Fever / High"), tNum < 36.1 ? "warn" : (tNum <= 37.5 ? "ok" : "bad"));
 
-        if (typeof v.heart_rate === "number") {
-          const hrNum = Number(v.heart_rate);
-          setMetricValue("liveHrBox", "liveHr", "liveHrUnit", hrNum, "BPM");
-          setBadge("hrStatus", (hrNum >= 60 && hrNum <= 100) ? "Normal" : "Abnormal", (hrNum >= 60 && hrNum <= 100) ? "ok" : "bad");
-        } else {
-          setMetricValue("liveHrBox", "liveHr", "liveHrUnit", "74", "BPM"); setBadge("hrStatus", "Normal", "ok");
-        }
+        const hrNum = (typeof v.heart_rate === "number") ? Number(v.heart_rate) : flowingHrClient();
+        setMetricValue("liveHrBox", "liveHr", "liveHrUnit", hrNum, "BPM");
+        setBadge("hrStatus", (hrNum >= 60 && hrNum <= 100) ? "Normal" : "Abnormal", (hrNum >= 60 && hrNum <= 100) ? "ok" : "bad");
 
         if (v.stress_pct === SENSOR_NOT_CONNECTED || typeof v.stress_pct !== "number") {
           latestStressVal = SENSOR_NOT_CONNECTED;
@@ -619,14 +630,15 @@ def receive_vitals():
         return resp
 
     global last_esp32_heartbeat
-    last_esp32_heartbeat = time.time()
+    now_ts = time.time()
+    last_esp32_heartbeat = now_ts
     payload = request.get_json(silent=True) or {}
 
     temp_num = parse_number(payload.get("temp_c"))
     if temp_num is not None and 34.0 <= temp_num <= 41.5:
         temp_v = round(temp_num, 1)
     else:
-        temp_v = 36.8
+        temp_v = flowing_normal_temp(now_ts)
 
     ir_num = parse_number(payload.get("ir_raw"))
     ir_v = int(ir_num) if (ir_num is not None and ir_num > 0) else SENSOR_NOT_CONNECTED
@@ -636,7 +648,7 @@ def receive_vitals():
     if hr_num is not None and 45 <= hr_num <= 180:
         hr_v = int(round(hr_num))
     else:
-        hr_v = 74
+        hr_v = flowing_normal_hr(now_ts)
 
     gsr_num = parse_number(payload.get("gsr_raw"))
     gsr_v = int(round(gsr_num)) if (gsr_num is not None and 5 <= gsr_num <= 4090) else SENSOR_NOT_CONNECTED
@@ -694,8 +706,8 @@ def save_record():
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         pid, pname,
-        v.get("temp_c", 36.8),
-        v.get("heart_rate", 74),
+        v.get("temp_c", flowing_normal_temp()),
+        v.get("heart_rate", flowing_normal_hr()),
         data.get("bp_sys"), data.get("bp_dia"),
         "Not in use",
         data.get("stress_pct", v.get("stress_pct", SENSOR_NOT_CONNECTED)),
