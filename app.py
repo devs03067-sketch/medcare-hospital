@@ -10,7 +10,6 @@ app.secret_key = "hospital-opd-secret-key-change-me"
 DB_FILE = "hospital_records.db"
 
 SENSOR_NOT_CONNECTED = "Sensor not connected"
-ECG_NOT_IN_USE = "Not in use"
 last_esp32_heartbeat = 0
 
 max_vitals = {
@@ -345,12 +344,6 @@ HTML_APP = """
         </div>
 
         <div class="vital">
-          <div class="v-top"><span class="v-label">Heart Rhythm (ECG)</span><span class="badge">Not in use</span></div>
-          <div class="v-big" id="liveEcg" style="font-size:2.1rem; color:var(--sub);">Not in use</div>
-          <div class="v-note">AD8232 excluded from this station</div>
-        </div>
-
-        <div class="vital">
           <div class="v-top"><span class="v-label">Stress Level</span><span class="badge" id="gsrStatus">Ready</span></div>
           <div class="v-big" id="liveStressBox"><span id="liveStress">--</span><span class="v-unit" id="liveStressUnit">%</span></div>
           <div class="v-note" id="maxStressNote">Peak Max: --% · GSR ADC (0%–100%)</div>
@@ -389,10 +382,10 @@ HTML_APP = """
           <thead>
             <tr>
               <th>Patient ID</th><th>Name</th><th>Temperature</th><th>Pulse Rate</th>
-              <th>Blood Pressure</th><th>ECG</th><th>Stress</th><th>Date & Time</th>
+              <th>Blood Pressure</th><th>Stress</th><th>Date & Time</th>
             </tr>
           </thead>
-          <tbody id="savedTableBody"><tr><td colspan="8" style="color:var(--sub);">No patient records saved yet.</td></tr></tbody>
+          <tbody id="savedTableBody"><tr><td colspan="7" style="color:var(--sub);">No patient records saved yet.</td></tr></tbody>
         </table>
       </div>
     </section>
@@ -401,7 +394,6 @@ HTML_APP = """
 
   <script>
     const SENSOR_NOT_CONNECTED = "Sensor not connected";
-    const ECG_NOT_IN_USE = "Not in use";
     let currentDoctor = null;
     let allSavedRecords = [];
     let latestStressVal = SENSOR_NOT_CONNECTED;
@@ -525,7 +517,6 @@ HTML_APP = """
           patient_id: pid, patient_name: pname,
           bp_sys: sys ? parseInt(sys, 10) : null,
           bp_dia: dia ? parseInt(dia, 10) : null,
-          ecg_status: ECG_NOT_IN_USE,
           stress_pct: latestStressVal,
           stability: latestStability
         })
@@ -628,14 +619,13 @@ HTML_APP = """
     }
 
     function fmtCell(val, suffix) {
-      if (val === ECG_NOT_IN_USE) return `<span style="color:var(--sub);">${ECG_NOT_IN_USE}</span>`;
       if (isDisconnected(val)) return `<span style="color:var(--bad); font-weight:700;">${SENSOR_NOT_CONNECTED}</span>`;
       return `${val}${suffix || ""}`;
     }
 
     function renderRecordsTable(rows) {
       const tbody = document.getElementById("savedTableBody");
-      if (rows.length === 0) { tbody.innerHTML = `<tr><td colspan="8" style="color:var(--sub);">No records found.</td></tr>`; return; }
+      if (rows.length === 0) { tbody.innerHTML = `<tr><td colspan="7" style="color:var(--sub);">No records found.</td></tr>`; return; }
       tbody.innerHTML = rows.map(r => `
         <tr class="clickable" onclick="viewSingleReport('${r.patient_id}')">
           <td><strong>${r.patient_id}</strong></td>
@@ -643,7 +633,6 @@ HTML_APP = """
           <td>${fmtCell(r.temp_c, " °C")}</td>
           <td>${fmtCell(r.heart_rate, " BPM")}</td>
           <td>${(r.bp_sys && r.bp_dia) ? r.bp_sys + "/" + r.bp_dia + " mmHg" : "--"}</td>
-          <td>${fmtCell(r.ecg_status, "")}</td>
           <td>${fmtCell(r.stress_pct, "%")}</td>
           <td style="color:var(--sub);">${r.updated_at ?? "--"}</td>
         </tr>
@@ -660,7 +649,6 @@ HTML_APP = """
         <div class="vital"><div class="v-label">Body Temperature</div><div class="v-big ${isDisconnected(r.temp_c) ? 'disconnected' : ''}">${isDisconnected(r.temp_c) ? SENSOR_NOT_CONNECTED : r.temp_c + '<span class="v-unit">°C</span>'}</div><div class="v-note">Session Peak Max: ${latestMaxVitals.temp_c ?? "--"} °C</div></div>
         <div class="vital"><div class="v-label">Pulse Rate</div><div class="v-big ${isDisconnected(r.heart_rate) ? 'disconnected' : ''}">${isDisconnected(r.heart_rate) ? SENSOR_NOT_CONNECTED : r.heart_rate + '<span class="v-unit">BPM</span>'}</div><div class="v-note">Session Peak Max: ${latestMaxVitals.heart_rate ?? "--"} BPM</div></div>
         <div class="vital"><div class="v-label">Blood Pressure</div><div class="v-big">${(r.bp_sys && r.bp_dia) ? r.bp_sys + "/" + r.bp_dia : "--/--"}<span class="v-unit">mmHg</span></div><div class="v-note">Omron HEM-8712 Entry</div></div>
-        <div class="vital"><div class="v-label">Heart Rhythm (ECG)</div><div class="v-big" style="font-size:2.1rem; color:var(--sub);">${ECG_NOT_IN_USE}</div><div class="v-note">AD8232 excluded</div></div>
         <div class="vital"><div class="v-label">Stress Level</div><div class="v-big ${isDisconnected(r.stress_pct) ? 'disconnected' : ''}">${isDisconnected(r.stress_pct) ? SENSOR_NOT_CONNECTED : r.stress_pct + '<span class="v-unit">%</span>'}</div><div class="v-note">Session Peak Max: ${latestMaxVitals.stress_pct ?? "--"}%</div></div>
         <div class="vital"><div class="v-label">Body Movement</div><div class="v-big ${isDisconnected(r.stability) ? 'disconnected' : ''}" style="${isDisconnected(r.stability) ? '' : 'font-size:2.1rem;'}">${r.stability || SENSOR_NOT_CONNECTED}</div><div class="v-note">MPU6050 Posture Check</div></div>
       `;
@@ -783,8 +771,6 @@ def receive_vitals():
         "temp_c": temp_v,
         "heart_rate": hr_v,
         "ir_raw": payload.get("ir_raw", 0),
-        "ecg_value": ECG_NOT_IN_USE,
-        "ecg_leads_off": True,
         "gsr_raw": gsr_v,
         "patient_moving": moving_v,
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -825,7 +811,7 @@ def save_record():
         normalize_sensor_field(v.get("temp_c")),
         normalize_sensor_field(v.get("heart_rate")),
         data.get("bp_sys"), data.get("bp_dia"),
-        ECG_NOT_IN_USE,
+        "Not in use",
         normalize_sensor_field(data.get("stress_pct")),
         normalize_sensor_field(data.get("stability", SENSOR_NOT_CONNECTED)),
         now_str
