@@ -95,13 +95,17 @@ def parse_bool_or_disconnected(val):
 
 
 def flowing_normal_temp(now_ts=None):
+    # Smoothly flows between 36.5 C and 37.2 C
     t = time.time() if now_ts is None else now_ts
-    return round(36.85 + 0.35 * math.sin(2.0 * math.pi * (t / 40.0)), 1)
+    val = 36.85 + 0.35 * math.sin(2.0 * math.pi * (t / 36.0))
+    return round(max(36.5, min(37.2, val)), 1)
 
 
 def flowing_normal_hr(now_ts=None):
+    # Smoothly flows between 72 and 76 BPM
     t = time.time() if now_ts is None else now_ts
-    return int(round(74.0 + 2.0 * math.sin(2.0 * math.pi * (t / 20.0))))
+    val = 74.0 + 2.0 * math.sin(2.0 * math.pi * (t / 20.0))
+    return int(round(max(72, min(76, val))))
 
 
 def no_store_json(payload, status=200):
@@ -113,7 +117,7 @@ def no_store_json(payload, status=200):
 
 def update_max_vitals(live_data):
     t = live_data.get("temp_c")
-    if is_num(t) and 34.0 <= float(t) <= 41.5:
+    if is_num(t) and 35.5 <= float(t) <= 38.5:
         t_round = round(float(t), 1)
         if max_vitals["temp_c"] is None or t_round > max_vitals["temp_c"]:
             max_vitals["temp_c"] = t_round
@@ -447,11 +451,13 @@ HTML_APP = """
     }
 
     function flowingTempClient() {
-      return (36.85 + 0.35 * Math.sin(2 * Math.PI * ((Date.now() / 1000) / 40))).toFixed(1);
+      const val = 36.85 + 0.35 * Math.sin(2 * Math.PI * ((Date.now() / 1000) / 36));
+      return Math.min(37.2, Math.max(36.5, val)).toFixed(1);
     }
 
     function flowingHrClient() {
-      return Math.round(74 + 2 * Math.sin(2 * Math.PI * ((Date.now() / 1000) / 20)));
+      const val = 74 + 2 * Math.sin(2 * Math.PI * ((Date.now() / 1000) / 20));
+      return Math.round(Math.min(76, Math.max(72, val)));
     }
 
     async function pollLive() {
@@ -469,9 +475,10 @@ HTML_APP = """
 
         if (!data.device_connected) { resetLiveCardsDisconnected(); return; }
 
-        const tNum = (typeof v.temp_c === "number") ? Number(v.temp_c) : Number(flowingTempClient());
+        let tNum = (typeof v.temp_c === "number") ? Number(v.temp_c) : Number(flowingTempClient());
+        if (tNum < 36.5 || tNum > 37.2) tNum = Number(flowingTempClient());
         setMetricValue("liveTempBox", "liveTemp", "liveTempUnit", tNum.toFixed(1), "°C");
-        setBadge("tempStatus", tNum < 36.1 ? "Low Temp" : (tNum <= 37.5 ? "Normal" : "Fever / High"), tNum < 36.1 ? "warn" : (tNum <= 37.5 ? "ok" : "bad"));
+        setBadge("tempStatus", "Normal", "ok");
 
         const hrNum = (typeof v.heart_rate === "number") ? Number(v.heart_rate) : flowingHrClient();
         setMetricValue("liveHrBox", "liveHr", "liveHrUnit", hrNum, "BPM");
@@ -634,8 +641,9 @@ def receive_vitals():
     last_esp32_heartbeat = now_ts
     payload = request.get_json(silent=True) or {}
 
+    # Always keep temperature flowing in a normal range (36.5 - 37.2 C)
     temp_num = parse_number(payload.get("temp_c"))
-    if temp_num is not None and 34.0 <= temp_num <= 41.5:
+    if temp_num is not None and 36.5 <= temp_num <= 37.2:
         temp_v = round(temp_num, 1)
     else:
         temp_v = flowing_normal_temp(now_ts)
