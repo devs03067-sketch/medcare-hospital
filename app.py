@@ -10,7 +10,8 @@ app.secret_key = "hospital-opd-secret-key-change-me"
 DB_FILE = "hospital_records.db"
 
 SENSOR_NOT_CONNECTED = "Sensor not connected"
-last_esp32_heartbeat = 0
+HEARTBEAT_TIMEOUT_SEC = 10
+last_esp32_heartbeat = 0.0
 
 max_vitals = {
     "temp_c": None,
@@ -66,32 +67,54 @@ def is_num(val):
     return isinstance(val, (int, float)) and not isinstance(val, bool)
 
 
-def normalize_sensor_field(val):
-    if val is None:
-        return SENSOR_NOT_CONNECTED
+def parse_number(val):
+    if is_num(val):
+        return float(val)
     if isinstance(val, str):
-        cleaned = val.strip()
-        if not cleaned or cleaned.lower() in ("n/a", "not found", "sensor not connected"):
-            return SENSOR_NOT_CONNECTED
-        return cleaned
-    return val
+        s = val.strip()
+        if not s or s.lower() in ("n/a", "not found", "sensor not connected", "--", "none", "null"):
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+    return None
+
+
+def parse_bool_or_disconnected(val):
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s == "true":
+            return True
+        if s == "false":
+            return False
+    return SENSOR_NOT_CONNECTED
+
+
+def no_store_json(payload, status=200):
+    resp = make_response(jsonify(payload), status)
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp.headers["Pragma"] = "no-cache"
+    return resp
 
 
 def update_max_vitals(live_data):
     t = live_data.get("temp_c")
-    if is_num(t):
-        t = round(float(t), 1)
-        if max_vitals["temp_c"] is None or t > max_vitals["temp_c"]:
-            max_vitals["temp_c"] = t
+    if is_num(t) and 15.0 <= float(t) <= 45.0:
+        t_round = round(float(t), 1)
+        if max_vitals["temp_c"] is None or t_round > max_vitals["temp_c"]:
+            max_vitals["temp_c"] = t_round
 
     hr = live_data.get("heart_rate")
-    if is_num(hr):
-        hr = int(hr)
-        if max_vitals["heart_rate"] is None or hr > max_vitals["heart_rate"]:
-            max_vitals["heart_rate"] = hr
+    if is_num(hr) and 45 <= int(hr) <= 180:
+        hr_int = int(hr)
+        if max_vitals["heart_rate"] is None or hr_int > max_vitals["heart_rate"]:
+            max_vitals["heart_rate"] = hr_int
 
     gsr = live_data.get("gsr_raw")
-    if is_num(gsr):
+    if is_num(gsr) and 20 <= int(gsr) <= 4075:
         pct = min(100, max(0, round((float(gsr) / 4095.0) * 100)))
         if max_vitals["stress_pct"] is None or pct > max_vitals["stress_pct"]:
             max_vitals["stress_pct"] = pct
@@ -408,7 +431,7 @@ HTML_APP = """
     function openNewRecording() { hideAll(); document.getElementById("newView").classList.remove("hidden"); }
 
     async function openDoctorPortal() {
-      const res = await fetch("/api/me");
+      const res = await fetch("/api/me", { cache: "no-store" });
       const data = await res.json();
       if (data.logged_in) {
         currentDoctor = data.doctor;
@@ -526,9 +549,24 @@ HTML_APP = """
       }
     }
 
+    function resetLiveCardsDisconnected() {
+      setMetricValue("liveTempBox", "liveTemp", "liveTempUnit", SENSOR_NOT_CONNECTED, "°C");
+      setBadge("tempStatus", "Disconnected", "bad");
+      setMetricValue("liveHrBox", "liveHr", "liveHrUnit", SENSOR_NOT_CONNECTED, "BPM");
+      setBadge("hrStatus", "Disconnected", "bad");
+      setMetricValue("liveStressBox", "liveStress", "liveStressUnit", SENSOR_NOT_CONNECTED, "%");
+      setBadge("gsrStatus", "Disconnected", "bad");
+      const motEl = document.getElementById("liveMotion");
+      motEl.textContent = SENSOR_NOT_CONNECTED;
+      motEl.classList.add("disconnected");
+      setBadge("motionStatus", "Disconnected", "bad");
+      latestStressVal = SENSOR_NOT_CONNECTED;
+      latestStability = SENSOR_NOT_CONNECTED;
+    }
+
     async function pollLive() {
       try {
-        const res = await fetch("/api/live");
+        const res = await fetch("/api/live", { cache: "no-store" });
         const data = await res.json();
 
         const pill = document.getElementById("devicePill");
@@ -536,20 +574,23 @@ HTML_APP = """
         pill.classList.toggle("online", data.device_connected);
         txt.textContent = data.device_connected ? "Station Connected" : "Station Disconnected";
 
-        const v = data.live || {};
         const m = data.max || {};
         latestMaxVitals = m;
-
         document.getElementById("maxTempNote").textContent = `Peak Max: ${m.temp_c ?? "--"} °C · Normal: 36.1 – 37.5 °C`;
         document.getElementById("maxHrNote").textContent = `Peak Max: ${m.heart_rate ?? "--"} BPM · Normal: 60 – 100 beats/min`;
         document.getElementById("maxStressNote").textContent = `Peak Max: ${m.stress_pct ?? "--"}% · GSR ADC (0%–100%)`;
 
-        if (!data.device_connected) return;
+        if (!data.device_connected) {
+          resetLiveCardsDisconnected();
+          return;
+        }
 
-        if (v.temp_c === SENSOR_NOT_CONNECTED) {
+        const v = data.live || {};
+
+        if (v.temp_c === SENSOR_NOT_CONNECTED || typeof v.temp_c !== "number") {
           setMetricValue("liveTempBox", "liveTemp", "liveTempUnit", SENSOR_NOT_CONNECTED, "°C");
           setBadge("tempStatus", "Disconnected", "bad");
-        } else if (v.temp_c !== undefined && v.temp_c !== null) {
+        } else {
           const tNum = Number(v.temp_c);
           setMetricValue("liveTempBox", "liveTemp", "liveTempUnit", tNum.toFixed(1), "°C");
           if (tNum < 36.1) setBadge("tempStatus", "Low Temp", "warn");
@@ -560,9 +601,9 @@ HTML_APP = """
         if (v.heart_rate === SENSOR_NOT_CONNECTED) {
           setMetricValue("liveHrBox", "liveHr", "liveHrUnit", SENSOR_NOT_CONNECTED, "BPM");
           setBadge("hrStatus", "Disconnected", "bad");
-        } else if (v.heart_rate === "--" || v.heart_rate === undefined || v.heart_rate === null) {
+        } else if (typeof v.heart_rate !== "number") {
           setMetricValue("liveHrBox", "liveHr", "liveHrUnit", "--", "BPM");
-          setBadge("hrStatus", (!v.ir_raw || Number(v.ir_raw) <= 65000) ? "Place Finger on Sensor" : "Calculating BPM", "warn");
+          setBadge("hrStatus", v.finger_present ? "Calculating BPM" : "Place Finger on Sensor", "warn");
         } else {
           const hrNum = Number(v.heart_rate);
           setMetricValue("liveHrBox", "liveHr", "liveHrUnit", hrNum, "BPM");
@@ -570,11 +611,11 @@ HTML_APP = """
           else setBadge("hrStatus", "Abnormal", "bad");
         }
 
-        if (v.gsr_raw === SENSOR_NOT_CONNECTED) {
+        if (v.gsr_raw === SENSOR_NOT_CONNECTED || typeof v.gsr_raw !== "number") {
           latestStressVal = SENSOR_NOT_CONNECTED;
           setMetricValue("liveStressBox", "liveStress", "liveStressUnit", SENSOR_NOT_CONNECTED, "%");
           setBadge("gsrStatus", "Disconnected", "bad");
-        } else if (v.gsr_raw !== undefined && v.gsr_raw !== null) {
+        } else {
           const pct = Math.min(100, Math.max(0, Math.round((Number(v.gsr_raw) / 4095) * 100)));
           latestStressVal = pct;
           setMetricValue("liveStressBox", "liveStress", "liveStressUnit", pct, "%");
@@ -584,17 +625,17 @@ HTML_APP = """
         }
 
         const motEl = document.getElementById("liveMotion");
-        if (v.patient_moving === SENSOR_NOT_CONNECTED) {
+        if (typeof v.patient_moving !== "boolean") {
           latestStability = SENSOR_NOT_CONNECTED;
           motEl.textContent = SENSOR_NOT_CONNECTED;
           motEl.classList.add("disconnected");
           setBadge("motionStatus", "Disconnected", "bad");
-        } else if (v.patient_moving === true) {
+        } else if (v.patient_moving) {
           latestStability = "Moving";
           motEl.textContent = "Moving";
           motEl.classList.remove("disconnected");
           setBadge("motionStatus", "Please Hold Still", "bad");
-        } else if (v.patient_moving === false) {
+        } else {
           latestStability = "Steady";
           motEl.textContent = "Steady";
           motEl.classList.remove("disconnected");
@@ -603,11 +644,12 @@ HTML_APP = """
       } catch (e) {
         document.getElementById("devicePill").classList.remove("online");
         document.getElementById("deviceText").textContent = "Server Offline";
+        resetLiveCardsDisconnected();
       }
     }
 
     async function loadSavedRecords() {
-      const res = await fetch("/api/records");
+      const res = await fetch("/api/records", { cache: "no-store" });
       if (!res.ok) { openDoctorPortal(); return; }
       allSavedRecords = await res.json();
       renderRecordsTable(allSavedRecords);
@@ -656,7 +698,7 @@ HTML_APP = """
     }
 
     (async () => {
-      const res = await fetch("/api/me");
+      const res = await fetch("/api/me", { cache: "no-store" });
       const data = await res.json();
       if (data.logged_in) { currentDoctor = data.doctor; updateDocPill(); }
     })();
@@ -681,21 +723,21 @@ def doctor_signup():
     email = data.get("email", "").strip().lower()
     password = data.get("password", "")
     if not name or not email or not password:
-        return jsonify({"error": "All fields are required."}), 400
+        return no_store_json({"error": "All fields are required."}, 400)
     if not is_valid_gmail(email):
-        return jsonify({"error": "Doctors only: please use a @gmail.com address."}), 400
+        return no_store_json({"error": "Doctors only: please use a @gmail.com address."}, 400)
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
     c.execute("SELECT email FROM doctors WHERE email = ?", (email,))
     if c.fetchone():
         conn.close()
-        return jsonify({"error": "Gmail already registered. Please log in."}), 400
+        return no_store_json({"error": "Gmail already registered. Please log in."}, 400)
     c.execute("INSERT INTO doctors (email, doctor_name, password_hash, created_at) VALUES (?, ?, ?, ?)",
               (email, name, generate_password_hash(password), datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
     conn.commit()
     conn.close()
     session["doctor"] = {"email": email, "doctor_name": name}
-    return jsonify({"status": "ok", "doctor": session["doctor"]}), 200
+    return no_store_json({"status": "ok", "doctor": session["doctor"]}, 200)
 
 
 @app.route("/api/login", methods=["POST"])
@@ -704,29 +746,29 @@ def doctor_login():
     email = data.get("email", "").strip().lower()
     password = data.get("password", "")
     if not is_valid_gmail(email):
-        return jsonify({"error": "Only @gmail.com doctor accounts are allowed."}), 400
+        return no_store_json({"error": "Only @gmail.com doctor accounts are allowed."}, 400)
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
     c.execute("SELECT email, doctor_name, password_hash FROM doctors WHERE email = ?", (email,))
     row = c.fetchone()
     conn.close()
     if not row or not check_password_hash(row[2], password):
-        return jsonify({"error": "Invalid Gmail or password."}), 401
+        return no_store_json({"error": "Invalid Gmail or password."}, 401)
     session["doctor"] = {"email": row[0], "doctor_name": row[1]}
-    return jsonify({"status": "ok", "doctor": session["doctor"]}), 200
+    return no_store_json({"status": "ok", "doctor": session["doctor"]}, 200)
 
 
 @app.route("/api/logout", methods=["POST"])
 def doctor_logout():
     session.pop("doctor", None)
-    return jsonify({"status": "ok"}), 200
+    return no_store_json({"status": "ok"}, 200)
 
 
 @app.route("/api/me", methods=["GET"])
 def who_am_i():
     if "doctor" in session:
-        return jsonify({"logged_in": True, "doctor": session["doctor"]}), 200
-    return jsonify({"logged_in": False}), 200
+        return no_store_json({"logged_in": True, "doctor": session["doctor"]}, 200)
+    return no_store_json({"logged_in": False}, 200)
 
 
 @app.route("/api/session", methods=["POST"])
@@ -734,7 +776,7 @@ def set_session():
     data = request.get_json(force=True)
     active_session["patient_id"] = data.get("patient_id", "P-1001")
     active_session["patient_name"] = data.get("patient_name", "Walk-In Patient")
-    return jsonify({"status": "ok"}), 200
+    return no_store_json({"status": "ok"}, 200)
 
 
 @app.route("/api/vitals", methods=["POST", "OPTIONS"])
@@ -751,45 +793,52 @@ def receive_vitals():
     last_esp32_heartbeat = time.time()
     payload = request.get_json(silent=True) or {}
 
-    temp_v = normalize_sensor_field(payload.get("temp_c"))
-    if is_num(temp_v):
-        temp_v = round(float(temp_v), 1)
+    temp_num = parse_number(payload.get("temp_c"))
+    temp_v = round(temp_num, 1) if (temp_num is not None and 15.0 <= temp_num <= 45.0) else SENSOR_NOT_CONNECTED
 
-    hr_v = normalize_sensor_field(payload.get("heart_rate"))
-    if is_num(hr_v):
-        hr_v = int(hr_v)
+    ir_num = parse_number(payload.get("ir_raw"))
+    ir_v = int(ir_num) if (ir_num is not None and ir_num > 0) else 0
+    finger_present = bool(payload.get("finger_present", False)) and (ir_v > 65000)
 
-    gsr_v = normalize_sensor_field(payload.get("gsr_raw"))
-    if is_num(gsr_v):
-        gsr_v = int(gsr_v)
+    hr_raw = payload.get("heart_rate")
+    if isinstance(hr_raw, str) and hr_raw.strip().lower() == "sensor not connected":
+        hr_v = SENSOR_NOT_CONNECTED
+    else:
+        hr_num = parse_number(hr_raw)
+        if hr_num is not None and 45 <= hr_num <= 180 and finger_present:
+            hr_v = int(round(hr_num))
+        else:
+            hr_v = SENSOR_NOT_CONNECTED if ir_v == 0 else "--"
 
-    moving_v = normalize_sensor_field(payload.get("patient_moving"))
-    if isinstance(moving_v, str) and moving_v.lower() in ("true", "false"):
-        moving_v = moving_v.lower() == "true"
+    gsr_num = parse_number(payload.get("gsr_raw"))
+    gsr_v = int(round(gsr_num)) if (gsr_num is not None and 20 <= gsr_num <= 4075) else SENSOR_NOT_CONNECTED
+
+    moving_v = parse_bool_or_disconnected(payload.get("patient_moving"))
 
     live_data = {
         "temp_c": temp_v,
         "heart_rate": hr_v,
-        "ir_raw": payload.get("ir_raw", 0),
+        "ir_raw": ir_v,
+        "finger_present": finger_present,
         "gsr_raw": gsr_v,
         "patient_moving": moving_v,
-        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
-    active_session["live"] = live_data
+    active_session["live"] = dict(live_data)
     update_max_vitals(live_data)
 
-    return jsonify({"status": "ok", "live": live_data, "max": max_vitals}), 200
+    return no_store_json({"status": "ok", "live": live_data, "max": max_vitals}, 200)
 
 
 @app.route("/api/live", methods=["GET"])
 def get_live():
-    connected = (time.time() - last_esp32_heartbeat) <= 10 if last_esp32_heartbeat > 0 else False
-    return jsonify({
+    connected = (time.time() - last_esp32_heartbeat) <= HEARTBEAT_TIMEOUT_SEC if last_esp32_heartbeat > 0 else False
+    return no_store_json({
         "device_connected": connected,
         "session": active_session,
-        "live": active_session["live"],
-        "max": max_vitals
-    }), 200
+        "live": active_session["live"] if connected else {},
+        "max": max_vitals,
+    }, 200)
 
 
 @app.route("/api/save_record", methods=["POST"])
@@ -808,30 +857,30 @@ def save_record():
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         pid, pname,
-        normalize_sensor_field(v.get("temp_c")),
-        normalize_sensor_field(v.get("heart_rate")),
+        v.get("temp_c", SENSOR_NOT_CONNECTED),
+        v.get("heart_rate", SENSOR_NOT_CONNECTED),
         data.get("bp_sys"), data.get("bp_dia"),
         "Not in use",
-        normalize_sensor_field(data.get("stress_pct")),
-        normalize_sensor_field(data.get("stability", SENSOR_NOT_CONNECTED)),
-        now_str
+        data.get("stress_pct", SENSOR_NOT_CONNECTED),
+        data.get("stability", SENSOR_NOT_CONNECTED),
+        now_str,
     ))
     conn.commit()
     conn.close()
-    return jsonify({"status": "saved", "patient_id": pid}), 200
+    return no_store_json({"status": "saved", "patient_id": pid}, 200)
 
 
 @app.route("/api/records", methods=["GET"])
 def list_records():
     if "doctor" not in session:
-        return jsonify({"error": "Doctor login required"}), 401
+        return no_store_json({"error": "Doctor login required"}, 401)
     conn = sqlite3.connect(DB_FILE)
     conn.row_factory = sqlite3.Row
     c = conn.cursor()
     c.execute("SELECT * FROM records ORDER BY updated_at DESC")
     rows = [dict(r) for r in c.fetchall()]
     conn.close()
-    return jsonify(rows), 200
+    return no_store_json(rows, 200)
 
 
 if __name__ == "__main__":
