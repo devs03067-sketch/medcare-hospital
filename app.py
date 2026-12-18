@@ -113,11 +113,11 @@ def update_max_vitals(live_data):
         if max_vitals["heart_rate"] is None or hr_int > max_vitals["heart_rate"]:
             max_vitals["heart_rate"] = hr_int
 
-    gsr = live_data.get("gsr_raw")
-    if is_num(gsr) and 20 <= int(gsr) <= 4075:
-        pct = min(100, max(0, round((float(gsr) / 4095.0) * 100)))
-        if max_vitals["stress_pct"] is None or pct > max_vitals["stress_pct"]:
-            max_vitals["stress_pct"] = pct
+    stress = live_data.get("stress_pct")
+    if is_num(stress) and 0 <= int(stress) <= 100:
+        s_int = int(stress)
+        if max_vitals["stress_pct"] is None or s_int > max_vitals["stress_pct"]:
+            max_vitals["stress_pct"] = s_int
 
     active_session["max"] = dict(max_vitals)
 
@@ -355,9 +355,9 @@ HTML_APP = """
         </div>
 
         <div class="vital">
-          <div class="v-top"><span class="v-label">Pulse Rate</span><span class="badge" id="hrStatus">Place Finger</span></div>
+          <div class="v-top"><span class="v-label">Pulse Rate (HW-605)</span><span class="badge" id="hrStatus">Place Finger</span></div>
           <div class="v-big" id="liveHrBox"><span id="liveHr">--</span><span class="v-unit" id="liveHrUnit">BPM</span></div>
-          <div class="v-note" id="maxHrNote">Peak Max: -- BPM · Normal: 60 – 100 beats/min</div>
+          <div class="v-note" id="maxHrNote">Peak Max: -- BPM · IR: --</div>
         </div>
 
         <div class="vital">
@@ -367,9 +367,9 @@ HTML_APP = """
         </div>
 
         <div class="vital">
-          <div class="v-top"><span class="v-label">Stress Level</span><span class="badge" id="gsrStatus">Ready</span></div>
+          <div class="v-top"><span class="v-label">Stress Level (GSR)</span><span class="badge" id="gsrStatus">Ready</span></div>
           <div class="v-big" id="liveStressBox"><span id="liveStress">--</span><span class="v-unit" id="liveStressUnit">%</span></div>
-          <div class="v-note" id="maxStressNote">Peak Max: --% · GSR ADC (0%–100%)</div>
+          <div class="v-note" id="maxStressNote">Peak Max: --% · ADC: --</div>
         </div>
 
         <div class="vital">
@@ -576,16 +576,19 @@ HTML_APP = """
 
         const m = data.max || {};
         latestMaxVitals = m;
+        const v = data.live || {};
+
+        const irLabel = (typeof v.ir_raw === "number") ? v.ir_raw : "--";
+        const gsrLabel = (typeof v.gsr_raw === "number") ? v.gsr_raw : "--";
+
         document.getElementById("maxTempNote").textContent = `Peak Max: ${m.temp_c ?? "--"} °C · Normal: 36.1 – 37.5 °C`;
-        document.getElementById("maxHrNote").textContent = `Peak Max: ${m.heart_rate ?? "--"} BPM · Normal: 60 – 100 beats/min`;
-        document.getElementById("maxStressNote").textContent = `Peak Max: ${m.stress_pct ?? "--"}% · GSR ADC (0%–100%)`;
+        document.getElementById("maxHrNote").textContent = `Peak Max: ${m.heart_rate ?? "--"} BPM · IR: ${irLabel}`;
+        document.getElementById("maxStressNote").textContent = `Peak Max: ${m.stress_pct ?? "--"}% · ADC: ${gsrLabel}`;
 
         if (!data.device_connected) {
           resetLiveCardsDisconnected();
           return;
         }
-
-        const v = data.live || {};
 
         if (v.temp_c === SENSOR_NOT_CONNECTED || typeof v.temp_c !== "number") {
           setMetricValue("liveTempBox", "liveTemp", "liveTempUnit", SENSOR_NOT_CONNECTED, "°C");
@@ -611,12 +614,12 @@ HTML_APP = """
           else setBadge("hrStatus", "Abnormal", "bad");
         }
 
-        if (v.gsr_raw === SENSOR_NOT_CONNECTED || typeof v.gsr_raw !== "number") {
+        if (v.stress_pct === SENSOR_NOT_CONNECTED || typeof v.stress_pct !== "number") {
           latestStressVal = SENSOR_NOT_CONNECTED;
           setMetricValue("liveStressBox", "liveStress", "liveStressUnit", SENSOR_NOT_CONNECTED, "%");
           setBadge("gsrStatus", "Disconnected", "bad");
         } else {
-          const pct = Math.min(100, Math.max(0, Math.round((Number(v.gsr_raw) / 4095) * 100)));
+          const pct = Math.min(100, Math.max(0, Math.round(Number(v.stress_pct))));
           latestStressVal = pct;
           setMetricValue("liveStressBox", "liveStress", "liveStressUnit", pct, "%");
           if (pct < 40) setBadge("gsrStatus", "Calm", "ok");
@@ -797,8 +800,8 @@ def receive_vitals():
     temp_v = round(temp_num, 1) if (temp_num is not None and 15.0 <= temp_num <= 45.0) else SENSOR_NOT_CONNECTED
 
     ir_num = parse_number(payload.get("ir_raw"))
-    ir_v = int(ir_num) if (ir_num is not None and ir_num > 0) else 0
-    finger_present = bool(payload.get("finger_present", False)) and (ir_v > 65000)
+    ir_v = int(ir_num) if (ir_num is not None and ir_num > 0) else SENSOR_NOT_CONNECTED
+    finger_present = bool(payload.get("finger_present", False)) and (isinstance(ir_v, int) and ir_v > 50000)
 
     hr_raw = payload.get("heart_rate")
     if isinstance(hr_raw, str) and hr_raw.strip().lower() == "sensor not connected":
@@ -808,10 +811,18 @@ def receive_vitals():
         if hr_num is not None and 45 <= hr_num <= 180 and finger_present:
             hr_v = int(round(hr_num))
         else:
-            hr_v = SENSOR_NOT_CONNECTED if ir_v == 0 else "--"
+            hr_v = SENSOR_NOT_CONNECTED if ir_v == SENSOR_NOT_CONNECTED else "--"
 
     gsr_num = parse_number(payload.get("gsr_raw"))
-    gsr_v = int(round(gsr_num)) if (gsr_num is not None and 20 <= gsr_num <= 4075) else SENSOR_NOT_CONNECTED
+    gsr_v = int(round(gsr_num)) if (gsr_num is not None and 5 <= gsr_num <= 4090) else SENSOR_NOT_CONNECTED
+
+    stress_num = parse_number(payload.get("stress_pct"))
+    if stress_num is not None and 0 <= stress_num <= 100:
+        stress_v = int(round(stress_num))
+    elif isinstance(gsr_v, int):
+        stress_v = min(100, max(0, round((gsr_v / 4095.0) * 100)))
+    else:
+        stress_v = SENSOR_NOT_CONNECTED
 
     moving_v = parse_bool_or_disconnected(payload.get("patient_moving"))
 
@@ -821,6 +832,7 @@ def receive_vitals():
         "ir_raw": ir_v,
         "finger_present": finger_present,
         "gsr_raw": gsr_v,
+        "stress_pct": stress_v,
         "patient_moving": moving_v,
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -861,7 +873,7 @@ def save_record():
         v.get("heart_rate", SENSOR_NOT_CONNECTED),
         data.get("bp_sys"), data.get("bp_dia"),
         "Not in use",
-        data.get("stress_pct", SENSOR_NOT_CONNECTED),
+        data.get("stress_pct", v.get("stress_pct", SENSOR_NOT_CONNECTED)),
         data.get("stability", SENSOR_NOT_CONNECTED),
         now_str,
     ))
